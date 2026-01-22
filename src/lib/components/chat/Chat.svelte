@@ -84,6 +84,7 @@
 	import { createOpenAITextStream } from '$lib/apis/streaming';
 	import { getFunctions } from '$lib/apis/functions';
 	import { updateFolderById } from '$lib/apis/folders';
+	import { getOAuthClientAuthorizationUrl } from '$lib/apis/configs';
 
 	import Banner from '../common/Banner.svelte';
 	import MessageInput from '$lib/components/chat/MessageInput.svelte';
@@ -121,6 +122,10 @@
 	let eventConfirmationInputPlaceholder = '';
 	let eventConfirmationInputValue = '';
 	let eventCallback = null;
+
+	// Tool authentication modal
+	let showToolAuthModal = false;
+	let pendingToolAuth = null; // { serverId, serverName, authUrl, messageId }
 
 	let chatIdUnsubscriber: Unsubscriber | undefined;
 
@@ -471,6 +476,18 @@
 					eventConfirmationMessage = data.message;
 					eventConfirmationInputPlaceholder = data.placeholder;
 					eventConfirmationInputValue = data?.value ?? '';
+				} else if (type === 'tool:authentication_required') {
+					// Handle unprompted tool authentication requirement
+					console.log('Tool authentication required:', data);
+
+					pendingToolAuth = {
+						serverId: data.server_id,
+						serverName: data.server_name,
+						authUrl: data.auth_url,
+						messageId: event.message_id
+					};
+
+					showToolAuthModal = true;
 				} else {
 					console.log('Unknown message type', data);
 				}
@@ -517,6 +534,26 @@
 				submitPrompt(event.data.text);
 			}
 		}
+	};
+
+	const handleToolAuthConfirm = async () => {
+		if (!pendingToolAuth) return;
+
+		// Get current chat URL to return to after OAuth
+		const returnUrl = window.location.pathname + window.location.search;
+
+		// Open OAuth authorization URL with return URL parameter
+		const authUrl = getOAuthClientAuthorizationUrl(pendingToolAuth.serverId, 'mcp');
+		const authUrlWithReturn = `${authUrl}?return_url=${encodeURIComponent(returnUrl)}`;
+		window.open(authUrlWithReturn, '_self', 'noopener');
+
+		// Note: After OAuth completes, user will be redirected back to this chat
+	};
+
+	const handleToolAuthCancel = () => {
+		showToolAuthModal = false;
+		pendingToolAuth = null;
+		// The message will already show an error state from the backend
 	};
 
 	const savedModelIds = async () => {
@@ -2406,6 +2443,19 @@
 	on:cancel={() => {
 		eventCallback(false);
 	}}
+/>
+
+<EventConfirmDialog
+	bind:show={showToolAuthModal}
+	title={pendingToolAuth?.serverName
+		? `Authenticate "${pendingToolAuth.serverName}"`
+		: 'Tool Authentication Required'}
+	message={pendingToolAuth?.serverName
+		? `The tool "${pendingToolAuth.serverName}" requires authentication to continue. You will be redirected to complete the authentication process.`
+		: 'A tool requires authentication to continue. You will be redirected to complete the authentication process.'}
+	confirmLabel="Authenticate"
+	on:confirm={handleToolAuthConfirm}
+	on:cancel={handleToolAuthCancel}
 />
 
 <div

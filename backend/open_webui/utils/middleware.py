@@ -105,7 +105,7 @@ from open_webui.utils.filter import (
 )
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.payload import apply_system_prompt_to_body
-from open_webui.utils.mcp.client import MCPClient
+from open_webui.utils.mcp.client import MCPClient, MCPOAuthRequiredException
 
 
 from open_webui.config import (
@@ -1761,9 +1761,81 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                             "client": mcp_clients[server_id],
                             "direct": False,
                         }
-                except Exception as e:
-                    log.debug(e)
+                except MCPOAuthRequiredException as e:
+                    log.warning(f"MCP server '{server_id}' requires OAuth authentication for user {user.id}")
                     if event_emitter:
+                        # Get server name for better UX
+                        server_name = mcp_server_connection.get("info", {}).get("name", server_id)
+
+                        await event_emitter(
+                            {
+                                "type": "tool:authentication_required",
+                                "data": {
+                                    "server_id": server_id,
+                                    "server_name": server_name,
+                                    "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
+                                    "message": f"The tool '{server_name}' requires authentication. Please authenticate to use this tool.",
+                                },
+                            }
+                        )
+                    continue
+                except Exception as e:
+                    log.debug(f"MCP server connection failed with exception type: {type(e).__name__}")
+                    log.debug(f"Exception details: {e}")
+                    log.debug(f"Exception __cause__: {e.__cause__ if hasattr(e, '__cause__') else 'None'}")
+                    log.debug(f"Exception __context__: {e.__context__ if hasattr(e, '__context__') else 'None'}")
+
+                    # Check if this is an ExceptionGroup (Python 3.11+) that might contain our OAuth exception
+                    oauth_exception_found = False
+                    if type(e).__name__ == 'ExceptionGroup' and hasattr(e, 'exceptions'):
+                        log.debug(f"Found ExceptionGroup with {len(e.exceptions)} exceptions")
+                        for idx, sub_exception in enumerate(e.exceptions):
+                            log.debug(f"Sub-exception {idx}: {type(sub_exception).__name__}: {sub_exception}")
+
+                            # Check for MCPOAuthRequiredException
+                            if isinstance(sub_exception, MCPOAuthRequiredException):
+                                log.warning(f"MCP server '{server_id}' requires OAuth authentication for user {user.id}")
+                                oauth_exception_found = True
+                                if event_emitter:
+                                    server_name = mcp_server_connection.get("info", {}).get("name", server_id)
+                                    await event_emitter(
+                                        {
+                                            "type": "tool:authentication_required",
+                                            "data": {
+                                                "server_id": server_id,
+                                                "server_name": server_name,
+                                                "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
+                                                "message": f"The tool '{server_name}' requires authentication. Please authenticate to use this tool.",
+                                            },
+                                        }
+                                    )
+                                break
+
+                            # Check for HTTPStatusError with 401 (OAuth requirement)
+                            # This happens when anyio catches the exception before our client.py handlers
+                            elif type(sub_exception).__name__ == 'HTTPStatusError' and hasattr(sub_exception, 'response'):
+                                if sub_exception.response.status_code == 401:
+                                    www_authenticate = sub_exception.response.headers.get("WWW-Authenticate", "")
+                                    log.debug(f"Found 401 HTTPStatusError, www_authenticate: {www_authenticate}")
+                                    if "Bearer" in www_authenticate or "OAuth" in www_authenticate:
+                                        log.warning(f"MCP server '{server_id}' requires OAuth authentication for user {user.id}")
+                                        oauth_exception_found = True
+                                        if event_emitter:
+                                            server_name = mcp_server_connection.get("info", {}).get("name", server_id)
+                                            await event_emitter(
+                                                {
+                                                    "type": "tool:authentication_required",
+                                                    "data": {
+                                                        "server_id": server_id,
+                                                        "server_name": server_name,
+                                                        "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
+                                                        "message": f"The tool '{server_name}' requires authentication. Please authenticate to use this tool.",
+                                                    },
+                                                }
+                                            )
+                                        break
+
+                    if not oauth_exception_found and event_emitter:
                         await event_emitter(
                             {
                                 "type": "chat:message:error",

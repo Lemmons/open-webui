@@ -3,11 +3,20 @@ from typing import Optional
 from contextlib import AsyncExitStack
 
 import anyio
+import httpx
+from loguru import logger as log
 
 from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider, TokenStorage
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
+
+
+class MCPOAuthRequiredException(Exception):
+    """Exception raised when MCP server requires OAuth authentication"""
+    def __init__(self, message: str, www_authenticate_header: Optional[str] = None):
+        super().__init__(message)
+        self.www_authenticate_header = www_authenticate_header
 
 
 class MCPClient:
@@ -33,8 +42,65 @@ class MCPClient:
                 with anyio.fail_after(10):
                     await self.session.initialize()
                 self.exit_stack = exit_stack.pop_all()
+            except httpx.HTTPStatusError as e:
+                await asyncio.shield(self.disconnect())
+                # Check if this is a 401 OAuth challenge
+                if e.response.status_code == 401:
+                    www_authenticate = e.response.headers.get("WWW-Authenticate", "")
+                    if "Bearer" in www_authenticate or "OAuth" in www_authenticate:
+                        raise MCPOAuthRequiredException(
+                            f"MCP server requires OAuth authentication: {url}",
+                            www_authenticate_header=www_authenticate
+                        ) from e
+                raise e
             except Exception as e:
                 await asyncio.shield(self.disconnect())
+
+                log.debug(f"MCP connection exception: {type(e).__name__}: {e}")
+
+                # Check multiple ways the exception might contain 401 OAuth information
+                www_authenticate = None
+                is_401 = False
+
+                # Check if the exception has a direct __cause__ that's an HTTPStatusError
+                if hasattr(e, '__cause__') and isinstance(e.__cause__, httpx.HTTPStatusError):
+                    log.debug(f"Found HTTPStatusError in __cause__: {e.__cause__.response.status_code}")
+                    if e.__cause__.response.status_code == 401:
+                        is_401 = True
+                        www_authenticate = e.__cause__.response.headers.get("WWW-Authenticate", "")
+
+                # Check if the exception has a response attribute (some libraries add this)
+                elif hasattr(e, 'response') and hasattr(e.response, 'status_code'):
+                    log.debug(f"Found response attribute with status: {e.response.status_code}")
+                    if e.response.status_code == 401:
+                        is_401 = True
+                        www_authenticate = e.response.headers.get("WWW-Authenticate", "")
+
+                # Check exception chain for any HTTPStatusError with 401
+                elif hasattr(e, '__context__') and isinstance(e.__context__, httpx.HTTPStatusError):
+                    log.debug(f"Found HTTPStatusError in __context__: {e.__context__.response.status_code}")
+                    if e.__context__.response.status_code == 401:
+                        is_401 = True
+                        www_authenticate = e.__context__.response.headers.get("WWW-Authenticate", "")
+
+                # Check if error message contains 401 and authentication-related keywords
+                elif "401" in str(e) and ("Unauthorized" in str(e) or "Authentication" in str(e) or "Bearer" in str(e)):
+                    log.debug("Detected 401 from error message")
+                    is_401 = True
+                    # Try to extract www-authenticate from error message if possible
+                    error_str = str(e)
+                    if "www-authenticate" in error_str.lower():
+                        www_authenticate = error_str
+
+                if is_401:
+                    log.debug(f"Detected 401 OAuth requirement, www_authenticate: {www_authenticate}")
+                    if www_authenticate and ("Bearer" in www_authenticate or "OAuth" in www_authenticate):
+                        log.info(f"Raising MCPOAuthRequiredException for {url}")
+                        raise MCPOAuthRequiredException(
+                            f"MCP server requires OAuth authentication: {url}",
+                            www_authenticate_header=www_authenticate
+                        ) from e
+
                 raise e
 
     async def list_tool_specs(self) -> Optional[dict]:
@@ -104,7 +170,8 @@ class MCPClient:
 
     async def disconnect(self):
         # Clean up and close the session
-        await self.exit_stack.aclose()
+        if self.exit_stack:
+            await self.exit_stack.aclose()
 
     async def __aenter__(self):
         await self.exit_stack.__aenter__()
