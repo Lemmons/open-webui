@@ -1399,6 +1399,47 @@ async def convert_url_images_to_base64(form_data):
     return form_data
 
 
+async def poll_for_oauth_token(
+    request,
+    user_id: str,
+    client_id: str,
+    timeout_seconds: int = 120,
+    poll_interval: float = 2.0,
+):
+    """
+    Poll for OAuth token to appear after user completes authentication.
+
+    Args:
+        request: FastAPI request object
+        user_id: User ID
+        client_id: OAuth client ID (e.g., "mcp:server_id")
+        timeout_seconds: Maximum time to wait
+        poll_interval: Seconds between checks
+
+    Returns:
+        OAuth token dict if found, None if timeout
+    """
+    import asyncio
+
+    end_time = asyncio.get_event_loop().time() + timeout_seconds
+
+    while asyncio.get_event_loop().time() < end_time:
+        try:
+            token = await request.app.state.oauth_client_manager.get_oauth_token(
+                user_id, client_id
+            )
+            if token:
+                log.info(f"OAuth token acquired for user {user_id}, client {client_id}")
+                return token
+        except Exception as e:
+            log.debug(f"Token check failed: {e}")
+
+        await asyncio.sleep(poll_interval)
+
+    log.warning(f"OAuth token polling timeout for user {user_id}, client {client_id}")
+    return None
+
+
 async def process_chat_payload(request, form_data, user, metadata, model):
     # Pipeline Inlet -> Filter Inlet -> Chat Memory -> Chat Web Search -> Chat Image Generation
     # -> Chat Code Interpreter (Form Data Update) -> (Default) Chat Tools Function Calling
@@ -1763,22 +1804,127 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         }
                 except MCPOAuthRequiredException as e:
                     log.warning(f"MCP server '{server_id}' requires OAuth authentication for user {user.id}")
-                    if event_emitter:
-                        # Get server name for better UX
-                        server_name = mcp_server_connection.get("info", {}).get("name", server_id)
 
-                        await event_emitter(
-                            {
-                                "type": "tool:authentication_required",
-                                "data": {
-                                    "server_id": server_id,
-                                    "server_name": server_name,
-                                    "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
-                                    "message": f"The tool '{server_name}' requires authentication. Please authenticate to use this tool.",
-                                },
-                            }
+                    # Check for bidirectional event calling capability
+                    if not event_caller:
+                        log.error(f"Cannot prompt for OAuth without websocket connection")
+                        if event_emitter:
+                            await event_emitter({
+                                "type": "chat:message:error",
+                                "data": {"error": {"content": f"Tool '{server_id}' requires authentication but cannot prompt without active connection"}}
+                            })
+                        continue
+
+                    server_name = mcp_server_connection.get("info", {}).get("name", server_id)
+
+                    # Ask user to authenticate (bidirectional - waits for response)
+                    user_response = await event_caller({
+                        "type": "oauth_required",
+                        "data": {
+                            "server_id": server_id,
+                            "server_name": server_name,
+                            "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
+                            "message": f"The tool '{server_name}' requires authentication.",
+                        },
+                    })
+
+                    # Check user's decision
+                    if not user_response or user_response is False:
+                        log.info(f"User declined OAuth for {server_id}")
+                        if event_emitter:
+                            await event_emitter({
+                                "type": "status",
+                                "data": {"description": f"Skipped tool '{server_name}' (authentication declined)", "done": True}
+                            })
+                        continue
+
+                    # User agreed - wait for OAuth token
+                    log.info(f"User initiated OAuth for {server_id}, waiting for token...")
+                    if event_emitter:
+                        await event_emitter({
+                            "type": "status",
+                            "data": {"description": f"Waiting for authentication of '{server_name}'...", "done": False}
+                        })
+
+                    # Poll for OAuth token
+                    oauth_client_id = f"mcp:{server_id}"
+                    token = await poll_for_oauth_token(request, user.id, oauth_client_id, timeout_seconds=120, poll_interval=2.0)
+
+                    if not token:
+                        log.error(f"OAuth timeout for {server_id}")
+                        if event_emitter:
+                            await event_emitter({
+                                "type": "chat:message:error",
+                                "data": {"error": {"content": f"Authentication timeout for '{server_name}'. Please try again."}}
+                            })
+                        continue
+
+                    # Token acquired! Retry MCP connection
+                    log.info(f"OAuth token acquired, retrying connection to {server_id}")
+                    if event_emitter:
+                        await event_emitter({
+                            "type": "status",
+                            "data": {"description": f"Authentication successful, connecting to '{server_name}'...", "done": False}
+                        })
+
+                    # Retry connection with OAuth token
+                    try:
+                        headers = {}
+                        if token:
+                            headers["Authorization"] = f"Bearer {token.get('access_token', '')}"
+
+                        connection_headers = mcp_server_connection.get("headers", None)
+                        if connection_headers and isinstance(connection_headers, dict):
+                            headers.update(connection_headers)
+
+                        # Create new client and connect
+                        mcp_clients[server_id] = MCPClient()
+                        await mcp_clients[server_id].connect(
+                            url=mcp_server_connection.get("url", ""),
+                            headers=headers if headers else None,
                         )
-                    continue
+
+                        # Get tool specs and register tools
+                        function_name_filter_list = mcp_server_connection.get("config", {}).get("function_name_filter_list", "")
+                        if isinstance(function_name_filter_list, str):
+                            function_name_filter_list = function_name_filter_list.split(",")
+
+                        tool_specs = await mcp_clients[server_id].list_tool_specs()
+                        for tool_spec in tool_specs:
+                            def make_tool_function(client, function_name):
+                                async def tool_function(**kwargs):
+                                    return await client.call_tool(function_name, function_args=kwargs)
+                                return tool_function
+
+                            if function_name_filter_list:
+                                if not is_string_allowed(tool_spec["name"], function_name_filter_list):
+                                    continue
+
+                            tool_function = make_tool_function(mcp_clients[server_id], tool_spec["name"])
+
+                            mcp_tools_dict[f"{server_id}_{tool_spec['name']}"] = {
+                                "spec": {**tool_spec, "name": f"{server_id}_{tool_spec['name']}"},
+                                "callable": tool_function,
+                                "type": "mcp",
+                                "client": mcp_clients[server_id],
+                                "direct": False,
+                            }
+
+                        log.info(f"Successfully connected to {server_id} after OAuth")
+                        if event_emitter:
+                            await event_emitter({
+                                "type": "status",
+                                "data": {"description": f"Connected to '{server_name}'", "done": True}
+                            })
+
+                    except Exception as retry_error:
+                        log.error(f"Failed to connect to {server_id} after OAuth: {retry_error}")
+                        if event_emitter:
+                            await event_emitter({
+                                "type": "chat:message:error",
+                                "data": {"error": {"content": f"Failed to connect to '{server_name}' after authentication: {str(retry_error)}"}}
+                            })
+                        continue
                 except Exception as e:
                     log.debug(f"MCP server connection failed with exception type: {type(e).__name__}")
                     log.debug(f"Exception details: {e}")
@@ -1787,53 +1933,151 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
                     # Check if this is an ExceptionGroup (Python 3.11+) that might contain our OAuth exception
                     oauth_exception_found = False
+                    requires_oauth = False
+
                     if type(e).__name__ == 'ExceptionGroup' and hasattr(e, 'exceptions'):
                         log.debug(f"Found ExceptionGroup with {len(e.exceptions)} exceptions")
                         for idx, sub_exception in enumerate(e.exceptions):
                             log.debug(f"Sub-exception {idx}: {type(sub_exception).__name__}: {sub_exception}")
 
-                            # Check for MCPOAuthRequiredException
+                            # Check for MCPOAuthRequiredException or HTTPStatusError with 401
+                            is_oauth_required = False
                             if isinstance(sub_exception, MCPOAuthRequiredException):
-                                log.warning(f"MCP server '{server_id}' requires OAuth authentication for user {user.id}")
-                                oauth_exception_found = True
-                                if event_emitter:
-                                    server_name = mcp_server_connection.get("info", {}).get("name", server_id)
-                                    await event_emitter(
-                                        {
-                                            "type": "tool:authentication_required",
-                                            "data": {
-                                                "server_id": server_id,
-                                                "server_name": server_name,
-                                                "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
-                                                "message": f"The tool '{server_name}' requires authentication. Please authenticate to use this tool.",
-                                            },
-                                        }
-                                    )
-                                break
-
-                            # Check for HTTPStatusError with 401 (OAuth requirement)
-                            # This happens when anyio catches the exception before our client.py handlers
+                                is_oauth_required = True
                             elif type(sub_exception).__name__ == 'HTTPStatusError' and hasattr(sub_exception, 'response'):
                                 if sub_exception.response.status_code == 401:
                                     www_authenticate = sub_exception.response.headers.get("WWW-Authenticate", "")
                                     log.debug(f"Found 401 HTTPStatusError, www_authenticate: {www_authenticate}")
                                     if "Bearer" in www_authenticate or "OAuth" in www_authenticate:
-                                        log.warning(f"MCP server '{server_id}' requires OAuth authentication for user {user.id}")
-                                        oauth_exception_found = True
-                                        if event_emitter:
-                                            server_name = mcp_server_connection.get("info", {}).get("name", server_id)
-                                            await event_emitter(
-                                                {
-                                                    "type": "tool:authentication_required",
-                                                    "data": {
-                                                        "server_id": server_id,
-                                                        "server_name": server_name,
-                                                        "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
-                                                        "message": f"The tool '{server_name}' requires authentication. Please authenticate to use this tool.",
-                                                    },
-                                                }
-                                            )
-                                        break
+                                        is_oauth_required = True
+
+                            if is_oauth_required:
+                                log.warning(f"MCP server '{server_id}' requires OAuth authentication for user {user.id}")
+                                oauth_exception_found = True
+                                requires_oauth = True
+                                break
+
+                    if requires_oauth:
+                        # Handle OAuth requirement with bidirectional event
+                        if not event_caller:
+                            log.error(f"Cannot prompt for OAuth without websocket connection")
+                            if event_emitter:
+                                await event_emitter({
+                                    "type": "chat:message:error",
+                                    "data": {"error": {"content": f"Tool '{server_id}' requires authentication but cannot prompt without active connection"}}
+                                })
+                            continue
+
+                        server_name = mcp_server_connection.get("info", {}).get("name", server_id)
+
+                        # Ask user to authenticate (bidirectional - waits for response)
+                        user_response = await event_caller({
+                            "type": "oauth_required",
+                            "data": {
+                                "server_id": server_id,
+                                "server_name": server_name,
+                                "auth_url": f"/oauth/clients/mcp:{server_id}/authorize",
+                                "message": f"The tool '{server_name}' requires authentication.",
+                            },
+                        })
+
+                        # Check user's decision
+                        if not user_response or user_response is False:
+                            log.info(f"User declined OAuth for {server_id}")
+                            if event_emitter:
+                                await event_emitter({
+                                    "type": "status",
+                                    "data": {"description": f"Skipped tool '{server_name}' (authentication declined)", "done": True}
+                                })
+                            continue
+
+                        # User agreed - wait for OAuth token
+                        log.info(f"User initiated OAuth for {server_id}, waiting for token...")
+                        if event_emitter:
+                            await event_emitter({
+                                "type": "status",
+                                "data": {"description": f"Waiting for authentication of '{server_name}'...", "done": False}
+                            })
+
+                        # Poll for OAuth token
+                        oauth_client_id = f"mcp:{server_id}"
+                        token = await poll_for_oauth_token(request, user.id, oauth_client_id, timeout_seconds=120, poll_interval=2.0)
+
+                        if not token:
+                            log.error(f"OAuth timeout for {server_id}")
+                            if event_emitter:
+                                await event_emitter({
+                                    "type": "chat:message:error",
+                                    "data": {"error": {"content": f"Authentication timeout for '{server_name}'. Please try again."}}
+                                })
+                            continue
+
+                        # Token acquired! Retry MCP connection
+                        log.info(f"OAuth token acquired, retrying connection to {server_id}")
+                        if event_emitter:
+                            await event_emitter({
+                                "type": "status",
+                                "data": {"description": f"Authentication successful, connecting to '{server_name}'...", "done": False}
+                            })
+
+                        # Retry connection with OAuth token
+                        try:
+                            headers = {}
+                            if token:
+                                headers["Authorization"] = f"Bearer {token.get('access_token', '')}"
+
+                            connection_headers = mcp_server_connection.get("headers", None)
+                            if connection_headers and isinstance(connection_headers, dict):
+                                headers.update(connection_headers)
+
+                            # Create new client and connect
+                            mcp_clients[server_id] = MCPClient()
+                            await mcp_clients[server_id].connect(
+                                url=mcp_server_connection.get("url", ""),
+                                headers=headers if headers else None,
+                            )
+
+                            # Get tool specs and register tools
+                            function_name_filter_list = mcp_server_connection.get("config", {}).get("function_name_filter_list", "")
+                            if isinstance(function_name_filter_list, str):
+                                function_name_filter_list = function_name_filter_list.split(",")
+
+                            tool_specs = await mcp_clients[server_id].list_tool_specs()
+                            for tool_spec in tool_specs:
+                                def make_tool_function(client, function_name):
+                                    async def tool_function(**kwargs):
+                                        return await client.call_tool(function_name, function_args=kwargs)
+                                    return tool_function
+
+                                if function_name_filter_list:
+                                    if not is_string_allowed(tool_spec["name"], function_name_filter_list):
+                                        continue
+
+                                tool_function = make_tool_function(mcp_clients[server_id], tool_spec["name"])
+
+                                mcp_tools_dict[f"{server_id}_{tool_spec['name']}"] = {
+                                    "spec": {**tool_spec, "name": f"{server_id}_{tool_spec['name']}"},
+                                    "callable": tool_function,
+                                    "type": "mcp",
+                                    "client": mcp_clients[server_id],
+                                    "direct": False,
+                                }
+
+                            log.info(f"Successfully connected to {server_id} after OAuth")
+                            if event_emitter:
+                                await event_emitter({
+                                    "type": "status",
+                                    "data": {"description": f"Connected to '{server_name}'", "done": True}
+                                })
+
+                        except Exception as retry_error:
+                            log.error(f"Failed to connect to {server_id} after OAuth: {retry_error}")
+                            if event_emitter:
+                                await event_emitter({
+                                    "type": "chat:message:error",
+                                    "data": {"error": {"content": f"Failed to connect to '{server_name}' after authentication: {str(retry_error)}"}}
+                                })
+                            continue
 
                     if not oauth_exception_found and event_emitter:
                         await event_emitter(

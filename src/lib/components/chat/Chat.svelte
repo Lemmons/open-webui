@@ -476,9 +476,10 @@
 					eventConfirmationMessage = data.message;
 					eventConfirmationInputPlaceholder = data.placeholder;
 					eventConfirmationInputValue = data?.value ?? '';
-				} else if (type === 'tool:authentication_required') {
-					// Handle unprompted tool authentication requirement
-					console.log('Tool authentication required:', data);
+				} else if (type === 'oauth_required') {
+					// Bidirectional OAuth authentication request
+					eventCallback = cb;
+
 
 					pendingToolAuth = {
 						serverId: data.server_id,
@@ -539,21 +540,41 @@
 	const handleToolAuthConfirm = async () => {
 		if (!pendingToolAuth) return;
 
-		// Get current chat URL to return to after OAuth
-		const returnUrl = window.location.pathname + window.location.search;
+		// Notify backend that user agreed to authenticate
+		if (eventCallback) {
+			eventCallback(true);
+			eventCallback = null;
+		}
 
-		// Open OAuth authorization URL with return URL parameter
+		// Close the modal
+		showToolAuthModal = false;
+
+		// Get OAuth URL and open in popup
 		const authUrl = getOAuthClientAuthorizationUrl(pendingToolAuth.serverId, 'mcp');
+		const returnUrl = window.location.pathname + window.location.search;
 		const authUrlWithReturn = `${authUrl}?return_url=${encodeURIComponent(returnUrl)}`;
-		window.open(authUrlWithReturn, '_self', 'noopener');
 
-		// Note: After OAuth completes, user will be redirected back to this chat
+		// Open OAuth in popup window (not same window)
+		const popup = window.open(authUrlWithReturn, '_blank', 'width=600,height=700,noopener');
+
+		// Check if popup was blocked
+		if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+			toast.error('Popup blocked. Please allow popups for OAuth authentication.');
+			// Backend will timeout eventually
+		}
+
+		pendingToolAuth = null;
 	};
 
 	const handleToolAuthCancel = () => {
+		// Notify backend that user declined
+		if (eventCallback) {
+			eventCallback(false);
+			eventCallback = null;
+		}
+
 		showToolAuthModal = false;
 		pendingToolAuth = null;
-		// The message will already show an error state from the backend
 	};
 
 	const savedModelIds = async () => {
