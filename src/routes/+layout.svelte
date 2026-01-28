@@ -620,6 +620,36 @@
 	};
 
 	onMount(async () => {
+		// IMPORTANT: Handle OAuth callback FIRST, before any other initialization
+		// This must run before API calls that might fail in a popup window
+		if (window.opener && !window.opener.closed) {
+			const urlParams = new URLSearchParams(window.location.search);
+			const error = urlParams.get('error');
+			const oauthSuccess = urlParams.get('oauth_success');
+
+			// Check if we're returning from an OAuth callback
+			const isOAuthCallback = oauthSuccess || error;
+
+			if (isOAuthCallback) {
+				console.log('[OAuth] Callback detected, notifying parent and closing popup...');
+
+				// Notify parent window of OAuth completion
+				if (error) {
+					window.opener.postMessage({ type: 'oauth:error', error: error }, window.location.origin);
+				} else {
+					window.opener.postMessage({ type: 'oauth:success' }, window.location.origin);
+				}
+
+				// Close the popup after a short delay to ensure message is received
+				setTimeout(() => {
+					window.close();
+				}, 300);
+
+				// Stop further initialization
+				return;
+			}
+		}
+
 		window.addEventListener('message', windowMessageEventHandler);
 
 		let touchstartY = 0;

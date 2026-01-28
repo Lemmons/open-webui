@@ -351,26 +351,37 @@ async def get_oauth_client_info_with_dynamic_client_registration(
             str(request.app.state.config.WEBUI_URL or request.base_url)
         ).rstrip("/")
 
+        # URL-encode the client_id to handle special characters like ':' in 'mcp:test'
+        encoded_client_id = urllib.parse.quote(client_id, safe="")
+
         oauth_client_metadata = OAuthClientMetadata(
             client_name="Open WebUI",
-            redirect_uris=[f"{redirect_base_url}/oauth/clients/{client_id}/callback"],
+            redirect_uris=[f"{redirect_base_url}/oauth/clients/{encoded_client_id}/callback"],
             grant_types=["authorization_code", "refresh_token"],
             response_types=["code"],
         )
 
         # Attempt to fetch OAuth server metadata to get registration endpoint & scopes
         discovery_urls = await get_discovery_urls(oauth_server_url)
+        log.debug(f"Discovery URLs to try: {discovery_urls}")
+
         for url in discovery_urls:
+            log.debug(f"Attempting discovery at: {url}")
             async with aiohttp.ClientSession(trust_env=True) as session:
                 async with session.get(
                     url, ssl=AIOHTTP_CLIENT_SESSION_SSL
                 ) as oauth_server_metadata_response:
+                    log.debug(f"Discovery response status: {oauth_server_metadata_response.status} from {url}")
+
                     if oauth_server_metadata_response.status == 200:
                         try:
-                            oauth_server_metadata = OAuthMetadata.model_validate(
-                                await oauth_server_metadata_response.json()
-                            )
+                            metadata_json = await oauth_server_metadata_response.json()
+                            log.debug(f"Discovery metadata: {json.dumps(metadata_json)}")
+
+                            oauth_server_metadata = OAuthMetadata.model_validate(metadata_json)
                             oauth_server_metadata_url = url
+                            log.debug(f"Successfully parsed OAuth metadata from {url}")
+
                             if (
                                 oauth_client_metadata.scope is None
                                 and oauth_server_metadata.scopes_supported is not None
@@ -378,6 +389,7 @@ async def get_oauth_client_info_with_dynamic_client_registration(
                                 oauth_client_metadata.scope = " ".join(
                                     oauth_server_metadata.scopes_supported
                                 )
+                                log.debug(f"Set scope from server metadata: {oauth_client_metadata.scope}")
 
                             if (
                                 oauth_server_metadata.token_endpoint_auth_methods_supported
@@ -385,71 +397,122 @@ async def get_oauth_client_info_with_dynamic_client_registration(
                                 not in oauth_server_metadata.token_endpoint_auth_methods_supported
                             ):
                                 # Pick the first supported method from the server
+                                old_method = oauth_client_metadata.token_endpoint_auth_method
                                 oauth_client_metadata.token_endpoint_auth_method = oauth_server_metadata.token_endpoint_auth_methods_supported[
                                     0
                                 ]
+                                log.debug(f"Changed token_endpoint_auth_method from {old_method} to {oauth_client_metadata.token_endpoint_auth_method}")
 
                             break
                         except Exception as e:
                             log.error(f"Error parsing OAuth metadata from {url}: {e}")
                             continue
+                    else:
+                        log.debug(f"Discovery failed at {url}, trying next URL")
 
         registration_url = None
         if oauth_server_metadata and oauth_server_metadata.registration_endpoint:
             registration_url = str(oauth_server_metadata.registration_endpoint)
+            log.debug(f"Using registration_endpoint from metadata: {registration_url}")
         else:
             _, base_url = get_parsed_and_base_url(oauth_server_url)
             registration_url = urllib.parse.urljoin(base_url, "/register")
+            log.debug(f"Using fallback registration URL: {registration_url}")
 
         registration_data = oauth_client_metadata.model_dump(
             exclude_none=True,
             mode="json",
             by_alias=True,
         )
+        log.debug(f"Registration request to {registration_url}:")
+        log.debug(f"Registration data: {json.dumps(registration_data)}")
 
         # Perform dynamic client registration and return client info
         async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.post(
                 registration_url, json=registration_data, ssl=AIOHTTP_CLIENT_SESSION_SSL
             ) as oauth_client_registration_response:
-                try:
-                    registration_response_json = (
-                        await oauth_client_registration_response.json()
-                    )
-
-                    # The mcp package requires optional unset values to be None. If an empty string is passed, it gets validated and fails.
-                    # This replaces all empty strings with None.
-                    registration_response_json = {
-                        k: (None if v == "" else v)
-                        for k, v in registration_response_json.items()
-                    }
-                    oauth_client_info = OAuthClientInformationFull.model_validate(
-                        {
-                            **registration_response_json,
-                            **{"issuer": oauth_server_metadata_url},
-                            **{"server_metadata": oauth_server_metadata},
-                        }
-                    )
-                    log.info(
-                        f"Dynamic client registration successful at {registration_url}, client_id: {oauth_client_info.client_id}"
-                    )
-                    return oauth_client_info
-                except Exception as e:
-                    error_text = None
+                log.debug(f"Registration response status: {oauth_client_registration_response.status}")
+                log.debug(f"Registration response headers: {dict(oauth_client_registration_response.headers)}")
+                # Check for success first
+                if oauth_client_registration_response.status in (200, 201):
                     try:
-                        error_text = await oauth_client_registration_response.text()
-                        log.error(
-                            f"Dynamic client registration failed at {registration_url}: {oauth_client_registration_response.status} - {error_text}"
+                        registration_response_json = (
+                            await oauth_client_registration_response.json()
                         )
-                    except Exception as e:
-                        pass
+                        log.debug(f"Registration response body: {json.dumps(registration_response_json)}")
 
-                    log.error(f"Error parsing client registration response: {e}")
-                    raise Exception(
-                        f"Dynamic client registration failed: {error_text}"
-                        if error_text
-                        else "Error parsing client registration response"
+                        # The mcp package requires optional unset values to be None. If an empty string is passed, it gets validated and fails.
+                        # This replaces all empty strings with None.
+                        registration_response_json = {
+                            k: (None if v == "" else v)
+                            for k, v in registration_response_json.items()
+                        }
+                        oauth_client_info = OAuthClientInformationFull.model_validate(
+                            {
+                                **registration_response_json,
+                                **{"issuer": oauth_server_metadata_url},
+                                **{"server_metadata": oauth_server_metadata},
+                            }
+                        )
+                        log.info(
+                            f"Dynamic client registration successful at {registration_url}, client_id: {oauth_client_info.client_id}"
+                        )
+                        return oauth_client_info
+                    except Exception as e:
+                        log.error(
+                            f"Error parsing successful registration response from {registration_url}: {e}"
+                        )
+                        raise Exception(
+                            f"Dynamic client registration succeeded but failed to parse response: {e}"
+                        )
+
+                # Handle error responses
+                error_text = None
+                error_json = None
+                try:
+                    # Try to get the response body as text first
+                    error_text = await oauth_client_registration_response.text()
+                    log.debug(f"Error response body (text): {error_text}")
+
+                    # Try to parse as JSON if it looks like JSON
+                    content_type = oauth_client_registration_response.headers.get('Content-Type', '')
+                    log.debug(f"Error response Content-Type: {content_type}")
+                    if 'application/json' in content_type:
+                        try:
+                            error_json = json.loads(error_text)
+                            log.debug(f"Error response body (JSON): {json.dumps(error_json)}")
+                        except:
+                            log.debug("Failed to parse error response as JSON")
+                            pass
+
+                    # Build a helpful error message
+                    status = oauth_client_registration_response.status
+                    if error_json:
+                        error_desc = error_json.get('error_description') or error_json.get('error') or error_text
+                        log.error(
+                            f"Dynamic client registration failed at {registration_url}: {status} - {error_desc}"
+                        )
+                        raise Exception(f"Dynamic client registration failed: {error_desc}")
+                    else:
+                        log.error(
+                            f"Dynamic client registration failed at {registration_url}: {status} - {error_text}"
+                        )
+                        raise Exception(f"Dynamic client registration failed: {error_text}")
+                except aiohttp.ClientError as e:
+                    log.error(
+                        f"Network error during client registration at {registration_url}: {e}"
                     )
+                    raise Exception(f"Dynamic client registration failed: Network error - {e}")
+                except Exception as e:
+                    # If we already raised our own exception above, re-raise it
+                    if "Dynamic client registration failed" in str(e):
+                        raise
+                    # Otherwise, handle unexpected errors
+                    log.error(
+                        f"Unexpected error during client registration at {registration_url}: {e}"
+                    )
+                    raise Exception(f"Dynamic client registration failed: {e}")
         raise Exception("Dynamic client registration failed")
     except Exception as e:
         log.error(f"Exception during dynamic client registration: {e}")
@@ -924,6 +987,10 @@ class OAuthClientManager:
                 f"{redirect_url}{separator}error={urllib.parse.quote_plus(error_message)}"
             )
             return RedirectResponse(url=redirect_url, headers=response.headers)
+
+        # Add oauth_success parameter to indicate successful authentication
+        separator = "&" if "?" in redirect_url else "?"
+        redirect_url = f"{redirect_url}{separator}oauth_success=true"
 
         response = RedirectResponse(url=redirect_url, headers=response.headers)
         return response

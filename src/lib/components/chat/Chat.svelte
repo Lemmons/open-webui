@@ -500,9 +500,23 @@
 
 	const onMessageHandler = async (event: {
 		origin: string;
-		data: { type: string; text: string };
+		data: { type: string; text: string; error?: string };
 	}) => {
 		if (event.origin !== window.origin) {
+			return;
+		}
+
+		// Handle OAuth completion from popup
+		if (event.data.type === 'oauth:success') {
+			console.debug('OAuth authentication successful');
+			toast.success('Authentication successful');
+			// The backend will automatically detect the new auth and continue the tool call
+			return;
+		}
+
+		if (event.data.type === 'oauth:error') {
+			console.error('OAuth authentication failed:', event.data.error);
+			toast.error(`Authentication failed: ${event.data.error}`);
 			return;
 		}
 
@@ -555,12 +569,28 @@
 		const authUrlWithReturn = `${authUrl}?return_url=${encodeURIComponent(returnUrl)}`;
 
 		// Open OAuth in popup window (not same window)
-		const popup = window.open(authUrlWithReturn, '_blank', 'width=600,height=700,noopener');
+		// IMPORTANT: Don't use 'noopener' - we need the popup to have window.opener
+		// so it can detect it's a popup and close itself after OAuth completion
+		const popup = window.open(authUrlWithReturn, '_blank', 'width=600,height=700');
 
 		// Check if popup was blocked
-		if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+		// Immediate null check is reliable - if null, it was definitely blocked
+		if (!popup) {
 			toast.error('Popup blocked. Please allow popups for OAuth authentication.');
-			// Backend will timeout eventually
+			// Note: eventCallback was already called with true above, backend is expecting auth
+			// Backend will timeout eventually if no OAuth callback is received
+		} else {
+			// Popup opened successfully, but check if it gets closed immediately by blocker
+			// Some browsers return a non-null reference but close it immediately
+			setTimeout(() => {
+				try {
+					if (popup.closed) {
+						toast.error('Popup was closed. Please allow popups for OAuth authentication.');
+					}
+				} catch (e) {
+					// Ignore errors accessing popup.closed (cross-origin issues)
+				}
+			}, 100);
 		}
 
 		pendingToolAuth = null;
